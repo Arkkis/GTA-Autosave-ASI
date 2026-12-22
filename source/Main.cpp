@@ -20,6 +20,9 @@
 #include <CCamera.h>
 #include <CClock.h>
 #include <CMessages.h>
+#ifdef GTAVC
+#include <CText.h>
+#endif
 #include <extensions/Config.h>
 #include <extensions/Screen.h>
 #include <Xinput.h>
@@ -363,6 +366,26 @@ namespace Utils {
 #endif
     }
 
+#ifdef GTAVC
+    // Vice City passes six hours inside SaveSlot(), before it writes the file. Restoring the
+    // clock afterwards fixes only the running game: the file, and so a retry, stays six hours
+    // late (and a day late past 18:00). While this object lives the game passes 0 minutes.
+    class NoTimePassedBySave {
+        static constexpr int MINUTES = 0x61A691;  // operand of "push 360" ahead of the call that passes the time
+        bool m_patched = false;
+    public:
+        NoTimePassedBySave() {
+            if (GetGameVersion() != GAME_10EN) return;
+            if (plugin::patch::GetUChar(MINUTES - 1) != 0x68 || plugin::patch::GetUInt(MINUTES) != 360) return;
+            plugin::patch::SetUInt(MINUTES, 0);
+            m_patched = true;
+        }
+        ~NoTimePassedBySave() {
+            if (m_patched) plugin::patch::SetUInt(MINUTES, 360);
+        }
+    };
+#endif
+
     bool IsMissionFailedTextVisible() {
 #ifdef GTA3
         if (!CMessages::BIGMessages) return false;
@@ -426,9 +449,28 @@ namespace Utils {
         }
         return false;
 #elif defined(GTAVC)
-        // Vice City doesn't expose the BIGMessages array, so we use an alternative approach:
-        // Detect mission failure by tracking when player goes from on-mission to off-mission
-        // without the mission count increasing. This is handled in HandleMissionRetry().
+        // Vice City: the SDK has no BIGMessages, so read it from the exe (1.0, the only
+        // version the mod supports). Six 0xB0-byte entries, the message on screen first.
+        // Compared with the game's own M_FAIL text, so every language works.
+        struct BigMessageVC {
+            const wchar_t* text;
+            unsigned int flag;
+            unsigned int time;
+            unsigned int startTime;
+            unsigned char rest[0xB0 - 0x10];
+        };
+        static_assert(sizeof(BigMessageVC) == 0xB0, "Vice City's big message entry is 0xB0 bytes");
+        if (GetGameVersion() != GAME_10EN) return false;
+        const BigMessageVC* messages = reinterpret_cast<const BigMessageVC*>(0x861010);
+
+        unsigned int currentTime = CTimer::m_snTimeInMilliseconds;
+        const wchar_t* failed = nullptr;
+        for (int i = 0; i < 6; i++) {
+            const BigMessageVC& msg = messages[i];
+            if (!msg.text || msg.time == 0 || currentTime >= msg.startTime + msg.time) continue;
+            if (!failed) failed = TheText.Get("M_FAIL");
+            if (failed && failed[0] && (msg.text == failed || wcscmp(msg.text, failed) == 0)) return true;
+        }
         return false;
 #endif
     }
@@ -440,7 +482,9 @@ namespace Utils {
         CFont::SetScale(scaleX, scaleY);
         CFont::SetFontStyle(FONT_GOTHIC);
         CFont::SetProportional(true);
-        CFont::SetWrapx(500.0f);
+        // Full screen width: the game keeps this value, and its area name (which sets none of its own)
+        // loops forever when a word is wider than it (a 500 px wrap froze Vice City at 2560x1440)
+        CFont::SetWrapx(SCREEN_WIDTH);
         CFont::SetColor(color);
         CFont::SetDropShadowPosition(2);
         CFont::SetDropColor(CRGBA(0, 0, 0, 255));
@@ -452,7 +496,9 @@ namespace Utils {
         CFont::SetScale(scaleX, scaleY);
         CFont::SetFontStyle(FONT_HEADING);
         CFont::SetPropOn();
-        CFont::SetWrapx(500.0f);
+        // Full screen width: the game keeps this value, and its area name (which sets none of its own)
+        // loops forever when a word is wider than it (a 500 px wrap froze Vice City at 2560x1440)
+        CFont::SetWrapx(SCREEN_WIDTH);
         CFont::SetColor(color);
         CFont::SetDropShadowPosition(2);
         CFont::SetDropColor(CRGBA(0, 0, 0, 255));
@@ -788,6 +834,7 @@ private:
     bool m_wasOnMission = false;  // Track previous mission state to detect new mission start
     bool m_wasMissionFailedTextVisible = false;  // Track if mission failed text was visible last frame
     bool m_showRetryPrompt = false;
+    bool m_haveRetrySave = false;  // The retry slot holds a save of the game being played
     bool m_retryYKeyWasPressed = false;
     bool m_retryNKeyWasPressed = false;
     char m_retryPromptText[96] = "";
@@ -902,6 +949,12 @@ private:
         if (m_lastGameTime > 0 && currentTime < m_lastGameTime) {
             ResetLoadState();
             m_autosaveDisplayUntil = 0;
+            // The retry save still fits only if it is the one that was loaded
+#ifdef GTASA
+            m_haveRetrySave = FrontEndMenuManager.m_nSelectedSaveGame == Config::MISSION_RETRY_SAVE_SLOT;
+#else
+            m_haveRetrySave = FrontEndMenuManager.m_nCurrentSaveSlot == Config::MISSION_RETRY_SAVE_SLOT;
+#endif
         }
     }
 
@@ -1001,6 +1054,13 @@ private:
 #ifdef GTASA
         SAGame::MakeValidSaveName(slot);
         bool saveSuccess = SAGame::GenericSave(0);
+#elif defined(GTAVC)
+        // SaveSlot() returns 0 on success, and also when the file could not be opened: that only sets the error code
+        bool saveSuccess;
+        {
+            Utils::NoTimePassedBySave keepTime;
+            saveSuccess = PcSaveHelper.SaveSlot(slot) == 0 && PcSaveHelper.nErrorCode == 0;
+        }
 #else
         bool saveSuccess = PcSaveHelper.SaveSlot(slot);
 #endif
@@ -1018,20 +1078,13 @@ private:
 
         Diag::Line("  autosave slot %d: %s", slot, saveSuccess ? "ok" : "reported failure");
 
-        // Vice City: SaveSlot() returns false even when save succeeds, so always show notification
-        // GTA III and SA: Use actual return value
-#ifdef GTAVC
-        bool shouldShowNotification = true;
-#else
-        bool shouldShowNotification = saveSuccess;
-#endif
-
-        if (shouldShowNotification) {
+        if (saveSuccess) {
             // Update the appropriate cooldown timer based on slot
             if (slot == Config::MISSION_COMPLETE_SAVE_SLOT) {
                 m_lastMissionCompleteAutosaveTime = currentTime;
             } else if (slot == Config::MISSION_RETRY_SAVE_SLOT) {
                 m_lastNearBlipAutosaveTime = currentTime;
+                m_haveRetrySave = true;
             }
 
             // Always update display timer
@@ -1046,7 +1099,7 @@ private:
         }
 
 #ifdef GTAVC
-        return shouldShowNotification;
+        return true;  // One attempt: a full or read-only disk must not mean a save every frame
 #else
         return saveSuccess;
 #endif
@@ -1077,10 +1130,9 @@ private:
         // Primary detection: Check if "Mission Failed" text is visible on screen
         bool missionFailedTextVisible = Utils::IsMissionFailedTextVisible();
 
-#if defined(GTA3) || defined(GTASA)
-        // GTA III/SA: Show prompt whenever mission failed text appears (simple and reliable)
-        if (missionFailedTextVisible && !m_wasMissionFailedTextVisible) {
-            // Mission failed text just appeared - show retry prompt if we have a save
+        // Mission failed text just appeared: offer the retry save, but only one that belongs to the
+        // game being played. The slot can hold a save from another day or another playthrough.
+        if (missionFailedTextVisible && !m_wasMissionFailedTextVisible && m_haveRetrySave) {
 #ifdef GTASA
             if (SAGame::CheckSlotDataValid(Config::MISSION_RETRY_SAVE_SLOT, false)) {
 #else
@@ -1089,16 +1141,6 @@ private:
                 m_showRetryPrompt = true;
             }
         }
-#elif defined(GTAVC)
-        // Vice City: Detect mission failure by tracking mission state changes
-        // If player was on mission, is now off mission, and mission count didn't increase -> mission failed
-        if (m_wasOnMission && !isOnMission && missionsPassed == m_lastMissionsPassed) {
-            // Mission ended without success - show retry prompt if we have a save
-            if (CheckSlotDataValid(Config::MISSION_RETRY_SAVE_SLOT)) {
-                m_showRetryPrompt = true;
-            }
-        }
-#endif
 
         // Track mission failed text visibility (prompt stays visible until user interacts)
         m_wasMissionFailedTextVisible = missionFailedTextVisible;
